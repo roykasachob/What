@@ -1,0 +1,296 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Theodolite DMS (Horizontal) OCR</title>
+  <style>
+    :root {
+      --bg: #0f172a; /* slate-900 */
+      --panel: #111827; /* gray-900 */
+      --text: #e5e7eb; /* gray-200 */
+      --accent: #38bdf8; /* sky-400 */
+      --muted: #94a3b8; /* slate-400 */
+      --ok: #22c55e; /* green-500 */
+      --warn: #f59e0b; /* amber-500 */
+    }
+    body { background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, "Helvetica Neue", Arial, "Apple Color Emoji", "Segoe UI Emoji"; margin: 0; }
+    header { padding: 1rem 1.25rem; border-bottom: 1px solid #1f2937; }
+    h1 { font-size: 1.35rem; margin: 0 0 .25rem 0; }
+    .sub { color: var(--muted); font-size: .9rem; }
+    main { display: grid; grid-template-columns: 1fr; gap: 1rem; padding: 1rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; }
+    .card { background: var(--panel); border: 1px solid #1f2937; border-radius: 12px; padding: 1rem; }
+    .card h2 { margin-top: 0; font-size: 1.05rem; }
+    .controls button, .controls input[type="file"] { margin-right: .5rem; margin-bottom: .5rem; }
+    button { background: #0ea5e9; color: white; border: none; border-radius: 8px; padding: .6rem .9rem; font-weight: 600; cursor: pointer; }
+    button.secondary { background: #374151; }
+    button:disabled { opacity: .6; cursor: not-allowed; }
+    label { display: block; margin: .5rem 0 .25rem; }
+    input[type="range"] { width: 100%; }
+    .row { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; }
+    canvas, video, img { max-width: 100%; border-radius: 12px; background: #0b1020; border: 1px solid #1f2937; }
+    .status { font-size: .9rem; color: var(--muted); }
+    .kv { display: grid; grid-template-columns: 140px 1fr; gap: .25rem .5rem; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; font-size: .95rem; }
+    .pill { display:inline-block; padding: .15rem .55rem; border-radius: 999px; font-size: .8rem; background: #1f2937; }
+    .ok { color: var(--ok); }
+    .warn { color: var(--warn); }
+    .overlay-label { position: absolute; background: rgba(34,197,94,0.15); color: #22c55e; padding: .2rem .45rem; border-radius: 6px; font-size: .8rem; backdrop-filter: blur(2px); }
+    .foot { color: var(--muted); font-size: .85rem; }
+    .copy { background: #22c55e; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Theodolite Horizontal Angle OCR (DMS)</h1>
+    <div class="sub">Capture a photo of the instrument display and extract the bottom DMS angle (horizontal). Runs entirely on-device.</div>
+  </header>
+  <main>
+    <div class="grid">
+      <section class="card">
+        <h2>1) Capture an Image</h2>
+        <div class="controls">
+          <input id="fileInput" type="file" accept="image/*" capture="environment" />
+          <button id="startCamBtn" class="secondary">Open Live Camera</button>
+          <button id="snapBtn" disabled>Take Snapshot</button>
+        </div>
+        <div class="row">
+          <video id="video" autoplay playsinline muted style="max-height:300px"></video>
+          <img id="previewImg" alt="Preview" />
+        </div>
+        <div class="status" id="capStatus">Waiting for image…</div>
+      </section>
+
+      <section class="card">
+        <h2>2) Select ROI (bottom area)</h2>
+        <label for="roiPct">Bottom ROI height (%)</label>
+        <input id="roiPct" type="range" min="20" max="60" step="2" value="40" />
+        <div class="row">
+          <button id="analyzeBtn" disabled>Analyze Bottom ROI</button>
+          <span class="pill" id="roiInfo">ROI: bottom 40%</span>
+        </div>
+        <canvas id="canvas" width="0" height="0" hidden></canvas>
+        <canvas id="roiCanvas" width="0" height="0" hidden></canvas>
+        <div class="status">Tip: fill the display frame, avoid glare, and keep the instrument steady.</div>
+      </section>
+
+      <section class="card">
+        <h2>3) OCR Result & Parsing</h2>
+        <div class="kv">
+          <div>Raw OCR text:</div>
+          <div class="mono" id="ocrText">—</div>
+          <div>Detected DMS:</div>
+          <div class="mono" id="dmsText">—</div>
+          <div>Decimal degrees:</div>
+          <div class="mono" id="decText">—</div>
+        </div>
+        <div class="row" style="margin-top:.5rem">
+          <button id="copyDec" class="copy" disabled>Copy Decimal</button>
+          <span class="status" id="ocrStatus">Idle</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Notes</h2>
+        <ul>
+          <li>On iOS, camera access requires HTTPS and uses inline playback; this page enables <em>playsinline</em> and <em>muted</em> to comply with Safari’s policies.</li>
+          <li>Use the file picker if the live camera doesn’t start. The picker prefers the back camera on mobile.</li>
+          <li>Only the lower (horizontal) DMS line is analyzed by default. Adjust the ROI slider if your display layout differs.</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <!-- Tesseract.js via CDN (v5) -->
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <script>
+    const fileInput = document.getElementById('fileInput');
+    const startCamBtn = document.getElementById('startCamBtn');
+    const snapBtn = document.getElementById('snapBtn');
+    const video = document.getElementById('video');
+    const previewImg = document.getElementById('previewImg');
+    const canvas = document.getElementById('canvas');
+    const roiCanvas = document.getElementById('roiCanvas');
+
+    const roiPct = document.getElementById('roiPct');
+    const roiInfo = document.getElementById('roiInfo');
+
+    const analyzeBtn = document.getElementById('analyzeBtn');
+    const ocrText = document.getElementById('ocrText');
+    const dmsText = document.getElementById('dmsText');
+    const decText = document.getElementById('decText');
+    const ocrStatus = document.getElementById('ocrStatus');
+    const capStatus = document.getElementById('capStatus');
+    const copyDec = document.getElementById('copyDec');
+
+    let stream = null;
+    let lastImageBitmap = null;
+
+    function setROIInfo() {
+      roiInfo.textContent = `ROI: bottom ${roiPct.value}%`;
+    }
+    setROIInfo();
+
+    roiPct.addEventListener('input', setROIInfo);
+
+    function drawToCanvasFromImage(img) {
+      const maxW = 1600; // limit to keep processing fast
+      const scale = Math.min(1, maxW / img.naturalWidth);
+      const w = Math.round(img.naturalWidth * scale);
+      const h = Math.round(img.naturalHeight * scale);
+      canvas.width = w; canvas.height = h; canvas.hidden = false;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      return { w, h };
+    }
+
+    function drawToCanvasFromVideo(v) {
+      const w = v.videoWidth; const h = v.videoHeight;
+      canvas.width = w; canvas.height = h; canvas.hidden = false;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(v, 0, 0, w, h);
+      return { w, h };
+    }
+
+    function extractBottomROI(pct) {
+      const w = canvas.width, h = canvas.height;
+      const roiH = Math.round(h * (pct / 100));
+      const y = h - roiH;
+      roiCanvas.width = w; roiCanvas.height = roiH; roiCanvas.hidden = false;
+      const src = canvas.getContext('2d');
+      const dst = roiCanvas.getContext('2d');
+      const imgData = src.getImageData(0, y, w, roiH);
+      // simple grayscale + contrast boost
+      const data = imgData.data;
+      const contrast = 1.35; // tune as needed
+      const brightness = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i], g = data[i+1], b = data[i+2];
+        // grayscale
+        let p = (0.299*r + 0.587*g + 0.114*b);
+        // contrast
+        p = (p - 128) * contrast + 128 + brightness;
+        p = Math.max(0, Math.min(255, p));
+        data[i] = data[i+1] = data[i+2] = p;
+      }
+      dst.putImageData(imgData, 0, 0);
+    }
+
+    async function recognizeROI() {
+      ocrStatus.textContent = 'Running OCR…';
+      analyzeBtn.disabled = true;
+      try {
+        const dataUrl = roiCanvas.toDataURL('image/png');
+        // whitelist digits and common DMS symbols to improve accuracy
+        const result = await Tesseract.recognize(dataUrl, 'eng', {
+          tessedit_char_whitelist: '0123456789°: -\'"′″.'
+        });
+        const text = (result.data && result.data.text) ? result.data.text : '';
+        ocrText.textContent = text || '—';
+        const parsed = parseDMS(text);
+        if (parsed) {
+          const { sign, deg, min, sec, dec } = parsed;
+          const signStr = sign < 0 ? '-' : '';
+          dmsText.textContent = `${signStr}${deg}° ${min}' ${sec}"`;
+          decText.textContent = dec.toFixed(8);
+          copyDec.disabled = false;
+          ocrStatus.textContent = 'OK';
+          ocrStatus.classList.add('ok');
+        } else {
+          dmsText.textContent = 'No DMS pattern found';
+          decText.textContent = '—';
+          copyDec.disabled = true;
+          ocrStatus.textContent = 'Try adjusting ROI / lighting';
+          ocrStatus.classList.remove('ok');
+        }
+      } catch (err) {
+        console.error(err);
+        ocrStatus.textContent = 'Error during OCR';
+        dmsText.textContent = '—';
+        decText.textContent = '—';
+        copyDec.disabled = true;
+      } finally {
+        analyzeBtn.disabled = false;
+      }
+    }
+
+    function parseDMS(raw) {
+      // Try multiple regex patterns for robustness
+      // Pattern with degree symbols
+      const sym = /([+-]?\d{1,3})\s*[°]?\s*[,:\-\s]*\s*(\d{1,2})\s*[\'′]?\s*[,:\-\s]*\s*(\d{1,2}(?:\.\d+)?)\s*[\"″]?/;
+      // Colon / space separated fallback
+      const sep = /([+-]?\d{1,3})[\s:\-](\d{1,2})[\s:\-](\d{1,2}(?:\.\d+)?)/;
+      const lines = raw.split(/\n+/).map(s => s.trim()).filter(Boolean);
+      for (let i = lines.length - 1; i >= 0; i--) { // start from bottom
+        const line = lines[i];
+        let m = line.match(sym) || line.match(sep);
+        if (m) {
+          const sign = (m[1].startsWith('-')) ? -1 : 1;
+          const deg = Math.abs(parseInt(m[1], 10));
+          const min = parseInt(m[2], 10);
+          const sec = parseFloat(m[3]);
+          if (isFinite(deg) && isFinite(min) && isFinite(sec)) {
+            const dec = sign * (deg + (min/60) + (sec/3600));
+            return { sign, deg, min, sec, dec };
+          }
+        }
+      }
+      return null;
+    }
+
+    function enableAnalyze() {
+      analyzeBtn.disabled = false;
+      capStatus.textContent = 'Image ready';
+    }
+
+    // File input path
+    fileInput.addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const url = URL.createObjectURL(file);
+      previewImg.src = url;
+      previewImg.onload = () => {
+        drawToCanvasFromImage(previewImg);
+        extractBottomROI(parseInt(roiPct.value, 10));
+        enableAnalyze();
+        URL.revokeObjectURL(url);
+      };
+    });
+
+    // Camera path
+    startCamBtn.addEventListener('click', async () => {
+      try {
+        startCamBtn.disabled = true;
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+        video.srcObject = stream;
+        await video.play();
+        snapBtn.disabled = false;
+        capStatus.textContent = 'Camera started';
+      } catch (err) {
+        console.error(err);
+        capStatus.textContent = 'Camera failed (use file picker)';
+        startCamBtn.disabled = false;
+      }
+    });
+
+    snapBtn.addEventListener('click', () => {
+      const dims = drawToCanvasFromVideo(video);
+      extractBottomROI(parseInt(roiPct.value, 10));
+      enableAnalyze();
+    });
+
+    analyzeBtn.addEventListener('click', recognizeROI);
+
+    copyDec.addEventListener('click', async () => {
+      const val = decText.textContent;
+      try {
+        await navigator.clipboard.writeText(val);
+        copyDec.textContent = 'Copied!';
+        setTimeout(() => copyDec.textContent = 'Copy Decimal', 1200);
+      } catch {}
+    });
+  </script>
+</body>
+</html>
